@@ -1,0 +1,87 @@
+name: TB520FU preset macOS account seed
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    if: github.repository == 'not-linyi/UniXNU-TB520FU-nfe'
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    env:
+      BASE_SEED_URL: https://github.com/not-linyi/UniXNU-TB520FU-nfe/releases/download/tmp-preset-base-20261231/setup.dbr
+      BASE_SEED_SHA256: 04a73a9da5d2570882cafe6e09679d21b5ed1c2a128bef10f533b0261ac3f724
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Prepare the blank base seed and pinned tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = x86_64
+          work="$RUNNER_TEMP/preset-work"
+          mkdir -p "$work"
+          echo "PRESET_WORK=$work" >> "$GITHUB_ENV"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 4 --max-time 240 \
+            -o "$work/base.dbr" "$BASE_SEED_URL"
+          printf '%s  %s\n' "$BASE_SEED_SHA256" "$work/base.dbr" | shasum -a 256 -c -
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 4 --max-time 60 \
+            -o "$work/packed_ramdisk.py" \
+            https://raw.githubusercontent.com/UniXNU/DarwinBoot/28bf7aead2e1aa5db8433c58db5d3c9bad8bc71d/Test/packed_ramdisk.py
+          printf '%s  %s\n' efb5fac21ae94dcb1aecd47da2b73a7112b487e43692ac6396858552d27a0e48 \
+            "$work/packed_ramdisk.py" | shasum -a 256 -c -
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 4 --max-time 120 \
+            -o "$work/age.tgz" \
+            https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz
+          printf '%s  %s\n' 1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade \
+            "$work/age.tgz" | shasum -a 256 -c -
+          tar -xzf "$work/age.tgz" -C "$work" age/age
+          chmod +x "$work/age/age"
+      - name: Add the preset local administrator without automatic login
+        shell: bash
+        env:
+          PRESET_ACCOUNT_JSON: ${{ secrets.TB520FU_PRESET_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$PRESET_ACCOUNT_JSON"
+          printf '%s' "$PRESET_ACCOUNT_JSON" | \
+            sudo -n "$(command -v python3)" -E -s -B \
+              "$GITHUB_WORKSPACE/scripts/patch-prebuilt-macos-data-seed.py" \
+              --base "$PRESET_WORK/base.dbr" \
+              --output "$PRESET_WORK/preset.dbr" \
+              --packed-ramdisk "$PRESET_WORK/packed_ramdisk.py" \
+              --volume-uuid B7481AC5-D07A-4C7F-8526-6332BA67F390 \
+              --expected-base-sha256 "$BASE_SEED_SHA256" \
+              --user-stdin
+      - name: Encrypt the finished Data seed
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          "$PRESET_WORK/age/age" -R \
+            "$GITHUB_WORKSPACE/.github/scripts/tb520fu-setup/recipient.txt" \
+            -o "$RUNNER_TEMP/preset.dbr.age" "$PRESET_WORK/preset.dbr"
+          shasum -a 256 "$RUNNER_TEMP/preset.dbr.age"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb520fu-preset-${{ github.run_id }}
+          path: ${{ runner.temp }}/preset.dbr.age
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - name: Remove plaintext working files
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${PRESET_WORK:-}" ] && [ -d "$PRESET_WORK" ]; then
+            sudo -n rm -rf "$PRESET_WORK"
+          fi
