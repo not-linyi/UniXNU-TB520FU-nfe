@@ -1,7 +1,7 @@
-name: TB520FU manual setup
+name: TB520FU local installer material
 on:
   push:
-    branches: [exp/tb520fu-manual-setup-20261230]
+    branches: [exp/tb520fu-local-setup-20261231]
     paths:
       - '.github/workflows/tb520fu-setup.yml'
       - '.github/scripts/tb520fu-setup/**'
@@ -54,21 +54,21 @@ jobs:
           fetch https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz \
             ipsw.tgz 2d5f28e30846598c8ef9b1a222e3403b98da8b3154f274d4f39a0a18fbec3dae
           tar -xzf ipsw.tgz ipsw
-          python3 -E -s -B scripts/make-macos-data-seed.py --help | grep -q -- --manual-setup
+          python3 -E -s -B scripts/make-macos-data-seed.py --help | grep -q -- --stage-local-admin
       - name: Prepare the pinned OS image
         shell: bash
         run: |
           set -euo pipefail
           cd "$SETUP_TEMP"
           python3 -I -B -u "$GITHUB_WORKSPACE/.github/scripts/tb520fu-setup/system_image.py"
-      - name: Create an account-free 48 GiB APFS seed and encrypt it
+      - name: Prepare a non-bootable 48 GiB installation template and encrypt it
         shell: bash
         run: |
           set -euo pipefail
           umask 077
           cd "$SETUP_TEMP"
           sudo -n "$(command -v python3)" -E -s -B scripts/make-macos-data-seed.py \
-            "$PWD/141-22233-021.dmg" "$PWD/setup.dbr" --gib 48 --manual-setup
+            "$PWD/141-22233-021.dmg" "$PWD/setup.dbr" --gib 48 --stage-local-admin
           ./age/age -R "$GITHUB_WORKSPACE/.github/scripts/tb520fu-setup/recipient.txt" \
             -o "$RUNNER_TEMP/setup.dbr.age" setup.dbr
           shasum -a 256 "$RUNNER_TEMP/setup.dbr.age"

@@ -23,6 +23,8 @@ blocks of the replaced files. --volume-uuid gives the Data volume the UUID the k
 
 --manual-setup creates a fresh volume at its final size with no account, automatic login or Setup completion state.
 It requires enough free space for the full image and the scratch volume. Choose a new output file.
+--stage-local-admin creates non-bootable installation material for the TB520FU local installer.
+Only the installer can finish it on the owner's device. No password or active account is created by the build.
 --skip-setup marks Setup Assistant done (/private/var/db/.AppleSetupDone: loginwindow shows its login window instead of Language
 Chooser and Setup Assistant, which would also ask to activate the Mac) and writes a managed SkipSetupItems, so a new user's first
 login skips Setup Assistant's per-user panes. --user adds a local administrator (uid 501, staff and admin, SALTED-SHA512-PBKDF2
@@ -61,6 +63,9 @@ import packed_ramdisk  # noqa: E402
 TEMPLATE = 'System/Library/Templates/Data'
 KEEP = ('private/', 'Users/', 'Library/Preferences/', 'Library/Keychains/')
 DSLOCAL = 'private/var/db/dslocal/nodes/Default'
+STAGED_USER = 'lapis'
+STAGED_LABEL = 'Lapis'
+RESERVATION = b'UNIXNU-NEW-ACCOUNT-V1\0'
 SETUP_SKIP = 'Library/Managed Preferences/com.apple.SetupAssistant.managed.plist'
 LOGINWINDOW_PREFS = 'Library/Preferences/com.apple.loginwindow.plist'
 KCPASSWORD = 'private/etc/kcpassword'
@@ -81,6 +86,8 @@ def main():
     parser.add_argument('--gib', type=int, required=True)
     parser.add_argument('--manual-setup', action='store_true',
                         help='create the final-size image directly and leave account creation to Setup Assistant')
+    parser.add_argument('--stage-local-admin', action='store_true',
+                        help='reserve a new account for the local installer (not a bootable seed)')
     parser.add_argument('--skip-setup', action='store_true',
                         help='mark Setup Assistant done (/private/var/db/.AppleSetupDone)')
     add_account_arguments(parser)
@@ -90,6 +97,10 @@ def main():
                         help='log the selected account in at boot (unattended test seeds only)')
     parser.add_argument('--volume-uuid', type=uuid.UUID, help='the Data volume UUID (default: a new one)')
     args = parser.parse_args()
+    if args.stage_local_admin and (args.manual_setup or args.skip_setup or args.user is not None or
+                                  args.user_stdin or args.interactive_user or args.real_name is not None or
+                                  args.auto_login or args.gib != 48):
+        parser.error('staging requires a new 48 GiB template with no credential or other setup options')
     if args.manual_setup and (args.skip_setup or args.user is not None or args.user_stdin or
                               args.interactive_user or args.real_name is not None or args.auto_login):
         parser.error('--manual-setup cannot preconfigure an account, skip Setup or enable automatic login')
@@ -196,24 +207,73 @@ def write_root(path, data, mode):
     path.chmod(mode)
 
 
-def add_user(dslocal, name, password, uid=501, real_name=None):
-    """A local administrator as System Settings writes one: the user record and its admin and staff memberships."""
-    salt, iterations = os.urandom(32), 50000
-    entropy = hashlib.pbkdf2_hmac('sha512', password.encode(), salt, iterations, 128)
-    shadow = plistlib.dumps({'SALTED-SHA512-PBKDF2': {'entropy': entropy, 'iterations': iterations, 'salt': salt}},
+def account_record(name, guid, salt, entropy, uid=501, real_name=None):
+    """Serialize a new local administrator record in the project's standard format."""
+    if len(salt) != 32 or len(entropy) != 128:
+        raise ValueError('invalid credential format')
+    shadow = plistlib.dumps({'SALTED-SHA512-PBKDF2': {'entropy': entropy, 'iterations': 50000, 'salt': salt}},
                             fmt=plistlib.FMT_BINARY)
-    guid = str(uuid.uuid4()).upper()
-    write_root(dslocal / 'users' / (name + '.plist'), plistlib.dumps({
+    return plistlib.dumps({
         'name': [name], 'realname': [real_name or name], 'uid': [str(uid)], 'gid': ['20'], 'home': ['/Users/' + name], 'shell': ['/bin/zsh'],
         'generateduid': [guid], 'passwd': ['********'], 'authentication_authority': [';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>'],
         'ShadowHashData': [shadow], '_writers_passwd': [name], '_writers_realname': [name], '_writers_hint': [name]},
-        fmt=plistlib.FMT_BINARY), 0o600)
+        fmt=plistlib.FMT_BINARY)
+
+
+def add_memberships(dslocal, name, guid):
     for group in ('admin', 'staff'):
         path = dslocal / 'groups' / (group + '.plist')
         record = plistlib.loads(path.read_bytes())
         record['users'] = [u for u in record.get('users', []) if u != name] + [name]
         record['groupmembers'] = [g for g in record.get('groupmembers', []) if g != guid] + [guid]
         write_root(path, plistlib.dumps(record, fmt=plistlib.FMT_BINARY), 0o600)
+
+
+def add_user(dslocal, name, password, uid=501, real_name=None):
+    """Create the user and add it to the local admin and staff groups."""
+    salt = os.urandom(32)
+    entropy = hashlib.pbkdf2_hmac('sha512', password.encode(), salt, 50000, 128)
+    guid = str(uuid.uuid4()).upper()
+    record = account_record(name, guid, salt, entropy, uid, real_name)
+    write_root(dslocal / 'users' / (name + '.plist'), record, 0o600)
+    add_memberships(dslocal, name, guid)
+
+
+def reserve_new_account(dslocal):
+    """Allocate an inert, exact-size file on a new scratch volume only."""
+    path = dslocal / 'users' / (STAGED_USER + '.plist')
+    if os.path.lexists(path):
+        raise SystemExit('refuse to replace an existing local account')
+    guid = str(uuid.uuid4()).upper()
+    size = len(account_record(STAGED_USER, guid, bytes(32), bytes(128), real_name=STAGED_LABEL))
+    header = RESERVATION + guid.encode('ascii') + b'\0'
+    if not len(header) < size < 4096:
+        raise SystemExit('unsupported account reservation size')
+    slot = header + os.urandom(size - len(header))
+    write_root(path, slot, 0o600)
+    add_memberships(dslocal, STAGED_USER, guid)
+    return slot
+
+
+def check_staged_admin(mount, slot):
+    path = mount / DSLOCAL / 'users' / (STAGED_USER + '.plist')
+    info = path.lstat()
+    if not (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and
+            slot.startswith(RESERVATION) and path.read_bytes() == slot):
+        raise SystemExit('invalid new local account reservation')
+    guid = slot[len(RESERVATION):].split(b'\0', 1)[0].decode('ascii')
+    if str(uuid.UUID(guid)).upper() != guid:
+        raise SystemExit('invalid reserved user identifier')
+    for group in ('staff', 'admin'):
+        record = plistlib.loads((mount / DSLOCAL / 'groups' / (group + '.plist')).read_bytes())
+        if record['users'].count(STAGED_USER) != 1 or record['groupmembers'].count(guid) != 1:
+            raise SystemExit('missing group membership')
+    prefs = mount / LOGINWINDOW_PREFS
+    if os.path.lexists(mount / KCPASSWORD) or (prefs.exists() and 'autoLoginUser' in plistlib.loads(prefs.read_bytes())):
+        raise SystemExit('automatic login is not supported')
+    for item in ('private/var/db/.AppleSetupDone', SETUP_SKIP, 'Users/' + STAGED_USER + '/.skipbuddy'):
+        if not (mount / item).is_file():
+            raise SystemExit('missing initial install file')
 
 
 def add_home(template, mount, name, uid=501, gid=20):
@@ -391,6 +451,8 @@ def check_manual_setup(mount):
 
 
 def build(parser, args, os_mount):
+    stage = getattr(args, 'stage_local_admin', False)
+    final_size = args.manual_setup or stage
     template = os_mount / TEMPLATE
     if not (os_mount / 'sbin/launchd').is_file() or not (os_mount / 'usr/share/firmlinks').is_file():
         parser.error('not a macOS IPSW system volume')
@@ -405,12 +467,15 @@ def build(parser, args, os_mount):
     with tempfile.TemporaryDirectory(prefix='new-macos-data-', dir=args.output.parent) as td:
         work = Path(td)
         raw = work / 'seed.cdr'
-        if args.manual_setup and shutil.disk_usage(work).free < (args.gib + 4) << 30:
+        if final_size and shutil.disk_usage(work).free < (args.gib + 4) << 30:
             raise SystemExit('insufficient free space for the requested full-size Data volume')
         # The scratch volume takes the whole template (about 0.8 GiB); the seed's own image only the result.
         with new_volume(work / 'scratch.cdr', '2g') as scratch:
             copy_template(template, scratch)
-            if args.skip_setup:
+            if stage:
+                check_manual_setup(scratch)
+                slot = reserve_new_account(scratch / DSLOCAL)
+            if args.skip_setup or stage:
                 done = scratch / 'private/var/db/.AppleSetupDone'
                 done.touch()
                 os.chown(done, 0, 0)
@@ -419,25 +484,29 @@ def build(parser, args, os_mount):
                 add_user(scratch / DSLOCAL, *args.user.split(':', 1), real_name=args.real_name)
             link_template_directories(scratch)
             kept, linked = link_template_files(scratch)
-            if args.skip_setup:   # after the links: Library/Managed Preferences is not kept as real files otherwise
+            if args.skip_setup or stage:   # write the setup preferences after link conversion
                 write_root(scratch / SETUP_SKIP, plistlib.dumps({'SkipSetupItems': SETUP_SKIP_ITEMS}, fmt=plistlib.FMT_XML), 0o644)
             if args.user:         # after the links, as real files ('Users/' is kept)
                 add_home(template, scratch, args.user.split(':', 1)[0])
+            if stage:
+                add_home(template, scratch, STAGED_USER)
             if args.keyboard_type:
                 add_keyboard_types(scratch, args.keyboard_type)
             if args.auto_login:
                 add_auto_login(scratch, *args.user.split(':', 1))
             remove_volume_logs(scratch)
-            with new_volume(raw, f'{args.gib}g' if args.manual_setup else '512m') as mount:
+            with new_volume(raw, f'{args.gib}g' if final_size else '512m') as mount:
                 subprocess.run(['ditto', scratch, mount], check=True)
                 if args.manual_setup:
                     check_manual_setup(mount)
+                if stage:
+                    check_staged_admin(mount, slot)
                 remove_volume_logs(mount)
         (work / 'scratch.cdr').unlink()
         print(f'{kept} template files copied, {linked} linked to /{TEMPLATE}, '
               f'{len(READONLY)} directories linked', file=sys.stderr)
         candidate = work / 'data.dbr'
-        if args.manual_setup:
+        if final_size:
             if raw.stat().st_size != args.gib << 30:
                 raise SystemExit('unexpected initial APFS image size')
             packed_ramdisk.pack(raw, candidate)
@@ -453,7 +522,10 @@ def build(parser, args, os_mount):
         if owner[0] and owner[1]:
             os.chown(candidate, int(owner[0]), int(owner[1]))
         candidate.replace(args.output)
-    print(json.dumps(dict(output=str(args.output), first_install=True, preserve_for_future_builds=True)))
+    if stage:
+        print(json.dumps(dict(output=str(args.output), installer_material=True, bootable=False)))
+    else:
+        print(json.dumps(dict(output=str(args.output), first_install=True, preserve_for_future_builds=True)))
 
 
 if __name__ == '__main__':
