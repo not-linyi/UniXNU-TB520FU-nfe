@@ -1,0 +1,81 @@
+name: TB520FU manual setup
+on:
+  push:
+    branches: [exp/tb520fu-manual-setup-20261230]
+    paths:
+      - '.github/workflows/tb520fu-setup.yml'
+      - '.github/scripts/tb520fu-setup/**'
+      - 'scripts/make-macos-data-seed.py'
+
+permissions:
+  contents: read
+
+jobs:
+  data:
+    if: github.repository == 'not-linyi/UniXNU-TB520FU-nfe'
+    runs-on: macos-26
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/tb520fu-setup/
+            /scripts/make-macos-data-seed.py
+            /scripts/macos_account.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Check public inputs and prepare a temporary working directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = arm64
+          root="$GITHUB_WORKSPACE/.github/scripts/tb520fu-setup"
+          work=$(mktemp -d "$RUNNER_TEMP/setup.XXXXXXXX")
+          echo "SETUP_TEMP=$work" >> "$GITHUB_ENV"
+          cd "$work"
+          fetch() {
+            curl --proto '=https' --proto-redir '=https' -fsSL --retry 4 --max-time 240 -o "$2" "$1"
+            printf '%s  %s\n' "$3" "$2" | shasum -a 256 -c -
+          }
+          mkdir -p drivers/DarwinBoot/Test scripts
+          cp "$GITHUB_WORKSPACE/scripts/"{make-macos-data-seed,macos_account}.py scripts/
+          fetch https://raw.githubusercontent.com/not-linyi/UniXNU-tb520fu-device/45a253c6f260bae0f269c4066920a5c4d5402731/board.toml \
+            board.toml 235380663b343b8cf193047a64f12ca5a56b8998b1091347c9c5658f4d9f3113
+          fetch https://raw.githubusercontent.com/UniXNU/DarwinBoot/28bf7aead2e1aa5db8433c58db5d3c9bad8bc71d/Test/packed_ramdisk.py \
+            drivers/DarwinBoot/Test/packed_ramdisk.py efb5fac21ae94dcb1aecd47da2b73a7112b487e43692ac6396858552d27a0e48
+          fetch https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz \
+            age.tgz 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876
+          tar -xzf age.tgz age/age
+          printf 'preflight' | ./age/age -R "$root/recipient.txt" -o check.age
+          fetch https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_arm64.tar.gz \
+            ipsw.tgz bf15ce151174dfeec9ef0b252f7c335996c77a740e59544066a6a24e689de3cf
+          tar -xzf ipsw.tgz ipsw
+          python3 -E -s -B scripts/make-macos-data-seed.py --help | grep -q -- --manual-setup
+      - name: Prepare the pinned OS image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SETUP_TEMP"
+          python3 -I -B -u "$GITHUB_WORKSPACE/.github/scripts/tb520fu-setup/system_image.py"
+      - name: Create an account-free 48 GiB APFS seed and encrypt it
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$SETUP_TEMP"
+          sudo -n "$(command -v python3)" -E -s -B scripts/make-macos-data-seed.py \
+            "$PWD/141-22233-021.dmg" "$PWD/setup.dbr" --gib 48 --manual-setup
+          ./age/age -R "$GITHUB_WORKSPACE/.github/scripts/tb520fu-setup/recipient.txt" \
+            -o "$RUNNER_TEMP/setup.dbr.age" setup.dbr
+          shasum -a 256 "$RUNNER_TEMP/setup.dbr.age"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb520fu-setup-${{ github.run_id }}
+          path: ${{ runner.temp }}/setup.dbr.age
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1

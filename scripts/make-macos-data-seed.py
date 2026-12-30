@@ -17,9 +17,12 @@ The copy is made in a scratch volume first and copied again into the seed's imag
 blocks of the replaced files. --volume-uuid gives the Data volume the UUID the kernel mounts
 (CONFIG_XNU_OWNER_DATA_VOLUME_UUID), so a new seed can replace an older one without a kernel build.
 
+    sudo python3 scripts/make-macos-data-seed.py OS OUTPUT --gib N --manual-setup
     sudo python3 scripts/make-macos-data-seed.py OS OUTPUT --gib N [--skip-setup] [--user NAME:PASSWORD [--auto-login]]
         [--user-stdin | --interactive-user] [--real-name DISPLAY_NAME] [--volume-uuid UUID]
 
+--manual-setup creates a fresh volume at its final size with no account, automatic login or Setup completion state.
+It requires enough free space for the full image and the scratch volume. Choose a new output file.
 --skip-setup marks Setup Assistant done (/private/var/db/.AppleSetupDone: loginwindow shows its login window instead of Language
 Chooser and Setup Assistant, which would also ask to activate the Mac) and writes a managed SkipSetupItems, so a new user's first
 login skips Setup Assistant's per-user panes. --user adds a local administrator (uid 501, staff and admin, SALTED-SHA512-PBKDF2
@@ -41,6 +44,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import stat
 import struct
 import subprocess
@@ -75,6 +79,8 @@ def main():
     parser.add_argument('os', type=Path, help='system volume mount or its disk image')
     parser.add_argument('output', type=Path)
     parser.add_argument('--gib', type=int, required=True)
+    parser.add_argument('--manual-setup', action='store_true',
+                        help='create the final-size image directly and leave account creation to Setup Assistant')
     parser.add_argument('--skip-setup', action='store_true',
                         help='mark Setup Assistant done (/private/var/db/.AppleSetupDone)')
     add_account_arguments(parser)
@@ -84,6 +90,9 @@ def main():
                         help='log the selected account in at boot (unattended test seeds only)')
     parser.add_argument('--volume-uuid', type=uuid.UUID, help='the Data volume UUID (default: a new one)')
     args = parser.parse_args()
+    if args.manual_setup and (args.skip_setup or args.user is not None or args.user_stdin or
+                              args.interactive_user or args.real_name is not None or args.auto_login):
+        parser.error('--manual-setup cannot preconfigure an account, skip Setup or enable automatic login')
     if os.geteuid() != 0:
         parser.error('run as root: the Data template keeps its owners')
     read_account(parser, args)
@@ -287,6 +296,29 @@ def set_volume_uuid(raw, new):
         f.write(data)
 
 
+def set_packed_volume_uuid(path, new):
+    """Bind a new packed seed without expanding tens of GiB of empty space."""
+    data = bytearray(path.read_bytes())
+    size, regions = packed_ramdisk.regions(data)
+    if not regions or regions[0][0] or regions[0][1][32:36] != b'NXSB':
+        raise ValueError('missing container superblock')
+    header = regions[0][1][:4096]
+    if struct.unpack_from('<IQ', header, 36) != (4096, size // 4096) or fletcher64(header[8:]) != header[:8]:
+        raise ValueError('invalid container size or checksum')
+    originals = set()
+    for _, region in regions:
+        for offset in range(0, len(region), 4096):
+            block = region[offset:offset + 4096]
+            if block[32:36] != b'APSB' or fletcher64(block[8:]) != block[:8]:
+                continue
+            originals.add(bytes(block[240:256]))
+            block[240:256] = new.bytes
+            block[:8] = fletcher64(block[8:])
+    if len(originals) != 1:
+        raise ValueError('expected exactly one APFS volume')
+    path.write_bytes(data)
+
+
 def link_template_files(mount):
     """Replace every regular file outside KEEP with a link to its template copy, keeping its owner."""
     kept = linked = 0
@@ -339,6 +371,25 @@ def prepare_output_directory(directory, owner):
             os.chown(path, int(owner[0]), int(owner[1]))
 
 
+def check_manual_setup(mount):
+    """Reject a template with Setup completion state or a preinstalled login."""
+    for relative in ('private/var/db/.AppleSetupDone', SETUP_SKIP, KCPASSWORD):
+        if os.path.lexists(mount / relative):
+            raise SystemExit(f'unexpected setup state: {relative}')
+    prefs = mount / LOGINWINDOW_PREFS
+    if os.path.lexists(prefs) and (prefs.is_symlink() or 'autoLoginUser' in plistlib.loads(prefs.read_bytes())):
+        raise SystemExit('unexpected loginwindow configuration')
+    users = mount / DSLOCAL / 'users'
+    if not users.is_dir() or users.is_symlink():
+        raise SystemExit('missing local directory records')
+    for path in users.glob('*.plist'):
+        if path.is_symlink():
+            raise SystemExit('unexpected link in local directory records')
+        record = plistlib.loads(path.read_bytes())
+        if any(501 <= int(uid) < 65534 for uid in record.get('uid', [])):
+            raise SystemExit('unexpected local user in the template')
+
+
 def build(parser, args, os_mount):
     template = os_mount / TEMPLATE
     if not (os_mount / 'sbin/launchd').is_file() or not (os_mount / 'usr/share/firmlinks').is_file():
@@ -354,6 +405,8 @@ def build(parser, args, os_mount):
     with tempfile.TemporaryDirectory(prefix='new-macos-data-', dir=args.output.parent) as td:
         work = Path(td)
         raw = work / 'seed.cdr'
+        if args.manual_setup and shutil.disk_usage(work).free < (args.gib + 4) << 30:
+            raise SystemExit('insufficient free space for the requested full-size Data volume')
         # The scratch volume takes the whole template (about 0.8 GiB); the seed's own image only the result.
         with new_volume(work / 'scratch.cdr', '2g') as scratch:
             copy_template(template, scratch)
@@ -375,19 +428,28 @@ def build(parser, args, os_mount):
             if args.auto_login:
                 add_auto_login(scratch, *args.user.split(':', 1))
             remove_volume_logs(scratch)
-            with new_volume(raw, '512m') as mount:
+            with new_volume(raw, f'{args.gib}g' if args.manual_setup else '512m') as mount:
                 subprocess.run(['ditto', scratch, mount], check=True)
+                if args.manual_setup:
+                    check_manual_setup(mount)
                 remove_volume_logs(mount)
         (work / 'scratch.cdr').unlink()
         print(f'{kept} template files copied, {linked} linked to /{TEMPLATE}, '
               f'{len(READONLY)} directories linked', file=sys.stderr)
-        if args.volume_uuid:
-            set_volume_uuid(raw, args.volume_uuid)
-        base = work / 'base.dbr'
-        packed_ramdisk.pack(raw, base)
         candidate = work / 'data.dbr'
-        subprocess.run([sys.executable, ROOT / 'scripts/seed-data-grow.py', '--gib', str(args.gib), base, candidate],
-                       check=True)
+        if args.manual_setup:
+            if raw.stat().st_size != args.gib << 30:
+                raise SystemExit('unexpected initial APFS image size')
+            packed_ramdisk.pack(raw, candidate)
+            if args.volume_uuid:
+                set_packed_volume_uuid(candidate, args.volume_uuid)
+        else:
+            if args.volume_uuid:
+                set_volume_uuid(raw, args.volume_uuid)
+            base = work / 'base.dbr'
+            packed_ramdisk.pack(raw, base)
+            subprocess.run([sys.executable, ROOT / 'scripts/seed-data-grow.py', '--gib', str(args.gib), base, candidate],
+                           check=True)
         if owner[0] and owner[1]:
             os.chown(candidate, int(owner[0]), int(owner[1]))
         candidate.replace(args.output)
