@@ -1,7 +1,11 @@
 name: TB520FU preset macOS account seed
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [exp/tb520fu-preset-user-20261231]
+    paths:
+      - '.github/workflows/tb520fu-preset.yml'
+      - 'scripts/patch-prebuilt-macos-data-seed.py'
 
 permissions:
   contents: read
